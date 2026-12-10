@@ -2,7 +2,7 @@
 
 # KDE for Home Assistant
 
-> **Fork of [Radeaus/kdeforhomeassistant](https://github.com/Radeaus/kdeforhomeassistant)** that adds [notifications from devices](#notifications-from-devices): phones and computers share their notifications with Home Assistant directly, and you choose per device and per app what comes in. Install this repository to get it; everything else works as upstream.
+> **Fork of [fixtse/kdeforhomeassistant](https://github.com/fixtse/kdeforhomeassistant) which is a fork of [Radeaus/kdeforhomeassistant](https://github.com/Radeaus/kdeforhomeassistant)** that adds sms conversations. Install this repository to get it; everything else works as upstream from fixtse (already requested to merge).
 
 A Home Assistant integration that speaks the [KDE Connect](https://kdeconnect.kde.org/) protocol. Home Assistant joins your network as a regular KDE Connect device, so your PCs and phones only need the normal KDE Connect app.
 

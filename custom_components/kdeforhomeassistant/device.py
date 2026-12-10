@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -46,6 +47,10 @@ from .kdeconnect.protocol import (
     PACKET_TYPE_RUNCOMMAND,
     PACKET_TYPE_RUNCOMMAND_REQUEST,
     PACKET_TYPE_SHARE_REQUEST,
+    PACKET_TYPE_SMS_MESSAGES,
+    PACKET_TYPE_SMS_REQUEST,
+    PACKET_TYPE_SMS_REQUEST_CONVERSATION,
+    PACKET_TYPE_SMS_REQUEST_CONVERSATIONS,
     PACKET_TYPE_SYSTEMVOLUME,
     PACKET_TYPE_SYSTEMVOLUME_REQUEST,
     pem_to_der,
@@ -73,6 +78,11 @@ WAKE_ON_LAN_PORT = 9
 # PulseAudio and PipeWire report 100% as this value; their maxVolume is higher
 # when volumes above 100% are allowed.
 NORMAL_SINK_VOLUME = 65536
+
+# KDE Connect may deliver the SMS response as several consecutive packets.
+# Wait for a short quiet period after the last packet before completing a request.
+SMS_RESPONSE_TIMEOUT = 30
+SMS_RESPONSE_QUIET_PERIOD = 0.75
 
 # The fields of a "kdeconnect.mpris" packet we keep per player.
 PLAYER_FIELDS = (
@@ -169,6 +179,13 @@ class KdeConnectDevice:
         self._notification_tokens: dict[str, object] = {}
         # Log a lost connection once, and once when it comes back.
         self._logged_unavailable = False
+        self._sms_request_lock = asyncio.Lock()
+        self._sms_pending: tuple[
+            int | None,
+            list[dict[str, Any]],
+            set[tuple[str, str]],
+            asyncio.Event,
+        ] | None = None
 
     @property
     def connected(self) -> bool:
@@ -260,6 +277,9 @@ class KdeConnectDevice:
             if self.supports(PACKET_TYPE_SYSTEMVOLUME_REQUEST):
                 self._send(PACKET_TYPE_SYSTEMVOLUME_REQUEST, {"requestSinks": True})
         else:
+            if self._sms_pending is not None:
+                # Wake an SMS request so it can fail promptly on disconnect.
+                self._sms_pending[3].set()
             self.locked = None
             self.players = {}
             self.media_artwork.clear()
@@ -297,6 +317,154 @@ class KdeConnectDevice:
             self._handle_systemvolume(body)
         elif packet.type == PACKET_TYPE_NOTIFICATION:
             self._handle_notification(packet)
+        elif packet.type == PACKET_TYPE_SMS_MESSAGES:
+            self._handle_sms_messages(body)
+
+    @callback
+    def _handle_sms_messages(self, body: dict[str, Any]) -> None:
+        """Accumulate SMS packets for the outstanding request."""
+        raw_messages = body.get("messages")
+        if not isinstance(raw_messages, list) or self._sms_pending is None:
+            return
+
+        thread_id, messages, seen, received = self._sms_pending
+        message_fields = (
+            "_id",
+            "addresses",
+            "body",
+            "date",
+            "thread_id",
+            "type",
+            "read",
+            "sub_id",
+            "attachments",
+        )
+        added = False
+        for raw_message in raw_messages:
+            if not isinstance(raw_message, dict):
+                continue
+            if thread_id is not None and str(raw_message.get("thread_id")) != str(thread_id):
+                continue
+
+            message = {
+                key: raw_message[key]
+                for key in message_fields
+                if key in raw_message
+            }
+            message_id = raw_message.get("_id")
+            if message_id is not None:
+                dedupe_key = (str(raw_message.get("thread_id", "")), str(message_id))
+            else:
+                # Older protocol implementations may omit the message ID.
+                dedupe_key = (
+                    str(raw_message.get("thread_id", "")),
+                    json.dumps(
+                        [
+                            raw_message.get("date"),
+                            raw_message.get("type"),
+                            raw_message.get("body"),
+                            raw_message.get("addresses"),
+                        ],
+                        sort_keys=True,
+                        default=str,
+                    ),
+                )
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            messages.append(message)
+            added = True
+
+        if added:
+            # The Android plugin can send a conversation response in multiple
+            # packets. Resetting this event lets the requester wait until the
+            # stream has been quiet before returning the accumulated messages.
+            received.set()
+
+    @callback
+    def send_sms(self, phone_number: str, message: str) -> bool:
+        """Send a text message through the paired Android phone."""
+        phone_number = phone_number.strip()
+        message = message.strip()
+        if not self.connected or not phone_number or not message:
+            return False
+        if not self.supports(PACKET_TYPE_SMS_REQUEST):
+            return False
+        return self._send(
+            PACKET_TYPE_SMS_REQUEST,
+            {
+                "version": 2,
+                "addresses": [{"address": phone_number}],
+                "messageBody": message,
+            },
+        )
+
+    async def async_request_sms_conversations(self) -> list[dict[str, Any]]:
+        """Request the latest SMS message from every conversation."""
+        return await self._async_request_sms(
+            PACKET_TYPE_SMS_REQUEST_CONVERSATIONS, {}, None
+        )
+
+    async def async_request_sms_conversation(
+        self, thread_id: int
+    ) -> list[dict[str, Any]]:
+        """Request the complete message history for one conversation."""
+        return await self._async_request_sms(
+            PACKET_TYPE_SMS_REQUEST_CONVERSATION, {"threadID": thread_id}, thread_id
+        )
+
+    async def _async_request_sms(
+        self, packet_type: str, body: dict[str, Any], thread_id: int | None
+    ) -> list[dict[str, Any]]:
+        """Send an SMS request and collect all response packets in its burst."""
+        if not self.connected:
+            raise ConnectionError("Phone is not connected")
+        async with self._sms_request_lock:
+            messages: list[dict[str, Any]] = []
+            seen: set[tuple[str, str]] = set()
+            received = asyncio.Event()
+            self._sms_pending = (thread_id, messages, seen, received)
+            if not self._send(packet_type, body):
+                self._sms_pending = None
+                raise ConnectionError("Could not send SMS request")
+            try:
+                # Wait for the first response packet, then continue collecting
+                # until no further packets arrive during the quiet period.
+                await asyncio.wait_for(received.wait(), timeout=SMS_RESPONSE_TIMEOUT)
+                if not self.connected:
+                    raise ConnectionError("Phone disconnected")
+                while True:
+                    received.clear()
+                    try:
+                        await asyncio.wait_for(
+                            received.wait(), timeout=SMS_RESPONSE_QUIET_PERIOD
+                        )
+                    except TimeoutError:
+                        break
+                    if not self.connected:
+                        raise ConnectionError("Phone disconnected")
+
+                if thread_id is None:
+                    # The inbox request returns one most-recent message per
+                    # thread. Keep one row per thread even if packets overlap.
+                    latest_by_thread: dict[str, dict[str, Any]] = {}
+                    for message in messages:
+                        key = str(message.get("thread_id", ""))
+                        current = latest_by_thread.get(key)
+                        if current is None or int(message.get("date") or 0) > int(
+                            current.get("date") or 0
+                        ):
+                            latest_by_thread[key] = message
+                    return sorted(
+                        latest_by_thread.values(),
+                        key=lambda item: int(item.get("date") or 0),
+                        reverse=True,
+                    )
+
+                return sorted(messages, key=lambda item: int(item.get("date") or 0))
+            finally:
+                if self._sms_pending is not None and self._sms_pending[3] is received:
+                    self._sms_pending = None
 
     # Notifications the device shares with us
 

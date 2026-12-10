@@ -37,7 +37,7 @@ from .const import (
 from .commands import parse_command
 from .device import OWN_COMMAND_NAMES, read_mac_address
 from .kdeconnect import DeviceInfo, PairingError
-from .kdeconnect.protocol import der_to_pem, filter_device_name
+from .kdeconnect.protocol import PACKET_TYPE_SMS_REQUEST, der_to_pem, filter_device_name
 
 if TYPE_CHECKING:
     from . import KdeConnectConfigEntry
@@ -77,6 +77,9 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
         ws_command_setup,
         ws_input,
         ws_screenshot,
+        ws_sms_conversations,
+        ws_sms_conversation,
+        ws_sms_send,
         ws_update_notifications,
     ):
         websocket_api.async_register_command(hass, command)
@@ -646,3 +649,109 @@ def ws_screenshot(
         connection.send_error(msg["id"], "no_screenshot_command", "No Screenshot command")
         return
     connection.send_result(msg["id"])
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/sms_conversations",
+        vol.Required("subentry_id"): cv.string,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_sms_conversations(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+) -> None:
+    """Request the latest message in every SMS conversation on a phone."""
+    entry = _loaded_entry(hass)
+    if entry is None:
+        _not_loaded(connection, msg["id"])
+        return
+    device = entry.runtime_data.devices.get(msg["subentry_id"])
+    if device is None:
+        connection.send_error(msg["id"], "not_found", "Unknown device")
+        return
+    try:
+        conversations = await device.async_request_sms_conversations()
+    except TimeoutError:
+        connection.send_error(
+            msg["id"],
+            "sms_timeout",
+            "The phone did not return its SMS conversations",
+        )
+    except ConnectionError as err:
+        connection.send_error(msg["id"], "not_connected", str(err))
+    else:
+        connection.send_result(msg["id"], {"conversations": conversations})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/sms_send",
+        vol.Required("subentry_id"): cv.string,
+        vol.Required("phone_number"): vol.All(cv.string, vol.Length(min=1, max=128)),
+        vol.Required("message"): vol.All(cv.string, vol.Length(min=1, max=10000)),
+    }
+)
+@websocket_api.require_admin
+@callback
+def ws_sms_send(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+) -> None:
+    """Send an SMS through a paired phone."""
+    entry = _loaded_entry(hass)
+    if entry is None:
+        _not_loaded(connection, msg["id"])
+        return
+    device = entry.runtime_data.devices.get(msg["subentry_id"])
+    if device is None:
+        connection.send_error(msg["id"], "not_found", "Unknown device")
+        return
+    phone_number = msg["phone_number"].strip()
+    message = msg["message"].strip()
+    if not phone_number or not message:
+        connection.send_error(msg["id"], "invalid_format", "Phone number and message are required")
+        return
+    if not device.connected:
+        connection.send_error(msg["id"], "not_connected", "Phone is not connected")
+        return
+    if not device.supports(PACKET_TYPE_SMS_REQUEST):
+        connection.send_error(msg["id"], "sms_not_supported", "The phone does not advertise SMS sending")
+        return
+    if not device.send_sms(phone_number, message):
+        connection.send_error(msg["id"], "sms_send_failed", "Could not send SMS request")
+        return
+    connection.send_result(msg["id"], {"sent": True})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/sms_conversation",
+        vol.Required("subentry_id"): cv.string,
+        vol.Required("thread_id"): vol.All(vol.Coerce(int), vol.Range(min=0)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_sms_conversation(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+) -> None:
+    """Request all SMS messages in one conversation from the phone."""
+    entry = _loaded_entry(hass)
+    if entry is None:
+        _not_loaded(connection, msg["id"])
+        return
+    device = entry.runtime_data.devices.get(msg["subentry_id"])
+    if device is None:
+        connection.send_error(msg["id"], "not_found", "Unknown device")
+        return
+    try:
+        messages = await device.async_request_sms_conversation(msg["thread_id"])
+    except TimeoutError:
+        connection.send_error(
+            msg["id"], "sms_timeout", "The phone did not return the SMS history"
+        )
+    except ConnectionError as err:
+        connection.send_error(msg["id"], "not_connected", str(err))
+    else:
+        connection.send_result(msg["id"], {"messages": messages})
+
